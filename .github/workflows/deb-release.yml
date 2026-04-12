@@ -1,217 +1,91 @@
-name: Create GitHub Release
+name: Debian Package Release
 
 on:
+  push:
+    tags:
+      - "v*"
+      - "bookworm-arm64-*"
   workflow_dispatch:
-  pull_request:
-    branches:
-      - master
-      - bullseye
-    types: [closed]
+    inputs:
+      release_tag:
+        description: Git tag to create or update for this package release
+        required: false
+        type: string
 
-
-env:
-  DEB_BUILD_DOCKER_IMAGE: "pitop/pi-top-os-deb-build"
-  DEB_BUILD_DOCKER_BRANCH: "master"
-  PACKAGECLOUD_REPO: "pi-top-os-unstable"
-  OS: "debian"
-  HOST_COMPILE: "\"architecture\":[\"amd64\"]"
-  X_COMPILE: "\"architecture\":[\"armhf\", \"arm64\"]"  # ARM 32 and 64 bit
+permissions:
+  contents: write
 
 jobs:
-  check-architecture:
-    runs-on: ubuntu-24.04
-    outputs:
-      architecture: ${{ steps.set-arch.outputs.architecture }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Determine target architecture
-        id: set-arch
-        # If any packages define architecture as other than 'all'
-        # then it can't be compiled on host architecture
-        run: |
-          architecture=$HOST_COMPILE
-          if grep '^Architecture:' debian/control | grep -q -v 'all'; then
-            architecture=$X_COMPILE
-          fi
-
-          echo "Building for $architecture"
-          echo "architecture=$architecture">>$GITHUB_OUTPUT
-
-  check-distro:
-    runs-on: ubuntu-24.04
-    outputs:
-      distros: ${{ steps.set-distros.outputs.distros }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-          fetch-depth: 0
-
-      - name: Determine build distro
-        id: set-distros
-        run: |
-          distros="\"distro\":[\"bookworm\", \"bullseye\"]"
-
-          # if bullseye branch exists, build for bookworm only
-          if git branch -r | grep -Eq "origin/bullseye$"; then
-            distros="\"distro\":[\"bookworm\"]"
-          fi
-
-          # if pull request to bullseye branch or current branch is bullseye, build only for bullseye
-          if [ $(echo ${{ github.head_ref }} | grep -qE "bullseye$") ] || [ ${{ github.ref }} = 'refs/heads/bullseye' ]; then
-            distros="\"distro\":[\"bullseye\"]"
-          fi
-
-          echo "Building for $distros"
-          echo "distros=$distros">>$GITHUB_OUTPUT
-
-  set-build-matrix:
-    needs: [check-distro, check-architecture]
-    runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
-    steps:
-      - name: Determine build matrix
-        id: set-matrix
-        run: |
-          matrix='{${{needs.check-distro.outputs.distros}}, ${{needs.check-architecture.outputs.architecture}}}'
-          echo "Building for $matrix"
-          echo "matrix=$matrix">>$GITHUB_OUTPUT
-
-  check-versions:
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged && github.head_ref == 'bump-changelog')
-    runs-on: ubuntu-24.04
-    outputs:
-      CURRENT_VERSION: ${{ steps.current_version.outputs.CURRENT_VERSION }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          submodules: true
-          fetch-depth: 0
-
-      - name: Get latest semver tag and latest version in changelog
-        run: |
-          set -x
-          sudo apt update
-          sudo apt install -y --no-install-recommends dpkg-dev npm
-          npm install -g git-latest-semver-tag
-
-          latest_tag=$(git-latest-semver-tag)
-          changelog_version=$(dpkg-parsechangelog -Sversion)
-
-          echo "LATEST_TAG=${latest_tag#v}" >> $GITHUB_ENV
-          echo "CURRENT_VERSION=${changelog_version}" >> $GITHUB_ENV
-
-      - name: Confirm version is higher than last tagged version
-        if: ${{ env.LATEST_TAG != '' }}
-        run: dpkg --compare-versions ${{ env.CURRENT_VERSION }} gt ${{ env.LATEST_TAG }}
-
-      - name: Set current version as output
-        id: current_version
-        run:
-          echo "CURRENT_VERSION=${{ env.CURRENT_VERSION }}">>"$GITHUB_OUTPUT"
-
   release:
-    needs: [set-build-matrix, check-versions]
-    runs-on: ubuntu-24.04
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged && github.head_ref == 'bump-changelog')
-    strategy:
-      fail-fast: false
-      matrix: ${{fromJSON(needs.set-build-matrix.outputs.matrix)}}
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          submodules: true
           fetch-depth: 0
+          submodules: true
 
-      - name: Patch lintian-overrides
-        if: matrix.distro  == 'bullseye'
-        run:
-          cp -r debian/bullseye-overrides/* debian/ || true
-
-      - name: Build Debian package
-        uses: pi-top/debian-package-build-action@master
-        with:
-          # https://github.com/pi-top/debian-package-build-action/pull/19
-          # lintian_check_changelog_spelling: false
-          target_architecture: ${{ matrix.architecture }}
-          docker_image: ${{ env.DEB_BUILD_DOCKER_IMAGE }}:${{ matrix.distro }}-${{ env.DEB_BUILD_DOCKER_BRANCH }}
-          signing_key: ${{ secrets.DEB_SIGNING_GPG_KEY }}
-          signing_passphrase: ${{ secrets.DEB_SIGNING_GPG_PASSPHRASE }}
-          build_directory: ./artifacts
-          LINTIAN_SHOW_OVERRIDES: 0
-          # Optional, repo-specific build environment variables
-          additional_env: |
-            DATA="${{ secrets.DATA }}"
-            TLS_KEY="${{ secrets.CERT_PRIVATE_KEY }}"
-            PYTHON_PACKAGE_VERSION="${{ needs.check-versions.outputs.CURRENT_VERSION }}"
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: "dsc-${{ matrix.distro }}"
-          path: "./artifacts"
-
-      - name: Upload .dsc to PackageCloud
-        uses: pi-top/ghaction-packagecloud@main
-        # Only 1 .dsc is required for source so take armhf if there's multiple
-        if: |
-          (
-            (
-              github.ref == 'refs/heads/master' ||
-              github.ref == 'refs/heads/bullseye'
-            ) &&
-            (
-              matrix.architecture == 'amd64' ||
-              matrix.architecture == 'armhf'
-            )
-          )
-        with:
-          repository: ${{ env.PACKAGECLOUD_REPO }}/${{ env.OS }}/${{ matrix.distro }}
-          files: |
-            ./artifacts/*.dsc
-        env:
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
-
-      - name: Upload .deb to PackageCloud
-        uses: pi-top/ghaction-packagecloud@main
-        with:
-          repository: ${{ env.PACKAGECLOUD_REPO }}/${{ env.OS }}/${{ matrix.distro }}
-          files: |
-            ./artifacts/*.deb
-        env:
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
-
-      - name: Install zip
-        uses: montudor/action-zip@v1
-
-      - name: Zip distro artifacts
+      - name: Install build toolchain
         run: |
-          ls -l ./artifacts
-          zip ${{ matrix.distro }}-${{ matrix.architecture }}.deb.zip ./artifacts/*
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            debhelper \
+            devscripts \
+            dpkg-dev \
+            equivs \
+            fakeroot \
+            git \
+            patch \
+            python3 \
+            rsync
 
-      - name: Set release tag
+      - name: Prepare build metadata
         run: |
-          release_tag="v${{ needs.check-versions.outputs.CURRENT_VERSION }}"
-          matrix="${{needs.set-build-matrix.outputs.matrix}}"
-
-          # if releasing ONLY for bullseye, prepend 'bullseye' to release tag
-          if [ ${{ matrix.distro }} = 'bullseye' ] && echo "${matrix}" | grep -qv 'bookworm'; then
-            release_tag="bullseye-$release_tag"
+          package_version="$(dpkg-parsechangelog -SVersion)"
+          upstream_version="${package_version%-*}"
+          if [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            release_tag="${{ github.event.inputs.release_tag }}"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            release_tag="${GITHUB_REF_NAME}"
+          else
+            release_tag="v${package_version}"
           fi
+          echo "PACKAGE_VERSION=${package_version}" >> "$GITHUB_ENV"
+          echo "PYTHON_PACKAGE_VERSION=${upstream_version}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${release_tag}" >> "$GITHUB_ENV"
 
-          echo "RELEASE_TAG=${release_tag}" >> $GITHUB_ENV
+      - name: Apply distro overrides
+        run: cp -r debian/bookworm-overrides/* debian/ || true
 
-      - name: Create release and upload package
-        uses: svenstaro/upload-release-action@v2
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          mk-build-deps \
+            --install \
+            --remove \
+            --tool 'apt-get -y --no-install-recommends -o Debug::pkgProblemResolver=yes' \
+            debian/control
+
+      - name: Build Debian packages
+        env:
+          PYTHON_PACKAGE_VERSION: ${{ env.PYTHON_PACKAGE_VERSION }}
+        run: dpkg-buildpackage -b -uc -us
+
+      - name: Collect release artifacts
+        run: |
+          mkdir -p dist
+          find .. -maxdepth 1 -type f \
+            \( -name '*.deb' -o -name '*.buildinfo' -o -name '*.changes' -o -name '*.dsc' -o -name '*.tar.*' \) \
+            -exec mv -t dist {} +
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
         with:
-          repo_token: ${{ secrets.PAT_GITHUB }}
-          file: ./${{ matrix.distro}}-${{ matrix.architecture }}.deb.zip
-          tag: ${{ env.RELEASE_TAG }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: dist/*
+          fail_on_unmatched_files: true
