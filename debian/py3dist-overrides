@@ -1,4 +1,5 @@
 click python3-click; PEP386
+click-log python3-click-log; PEP386
 matplotlib python3-matplotlib; PEP386
 monotonic python3-monotonic; PEP386
 numpy python3-numpy; PEP386

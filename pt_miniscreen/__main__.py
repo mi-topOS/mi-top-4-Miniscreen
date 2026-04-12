@@ -2,7 +2,7 @@ import logging
 from os import environ
 from typing import Union
 import click
-import click_logging
+import click_log as click_logging
 from pitop.system.pitop import Pitop
 from pitop.common.pt_os import is_pi_top_os
 from pitop.common.state_manager import StateManager
